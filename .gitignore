@@ -2,7 +2,6 @@
 .vscode
 .DS_Store
 *.pdf
-*.lund
 *.log
 *.out
 *.err
@@ -13,3 +12,12 @@
 *.fls
 *.api
 *.npz
+
+# local outputs (run_local.sh, compare_lund_xsec.py, closure_targets.py)
+local_runs/
+compare/
+
+# build products (ACLiC, Python)
+runEventGenerator_cpp*
+*_ACLiC_dict*
+__pycache__/

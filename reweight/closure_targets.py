@@ -26,13 +26,13 @@ in-grid cell for the prediction. Pull = (G - s X) / sqrt(s X + s^2 var X),
 with X's own error (the target's, or the prediction's sum of w^2) folded in.
 
     python closure_targets.py \\
-        --gen ../gen_truth_iter1_*.root \\
+        --gen ../local_runs/gen_truth_iter1_*.root \\
         --weights ../pair_weight_iter0.root \\
-        --proposal ../gen_truth_12293_4M.root --min-gen 200 \\
+        --proposal ../gen_truth_12293_2M.root --min-gen 100 --mode hybrid \\
         --target 2212,-2212 ../xsec4d_Mppbar_pooled_iter0.npz \\
         --target 2212,2212  ../xsec4d_Mpp_iter0.npz \\
-        --slow-target 2212 ../pslow_data_iter0.npz ../pslow_rec_iter0.npz \\
-        --out ../closure_iter0.pdf
+        --slow-target 2212 ../pslow_xsec_iter0.npz \\
+        --out ../local_runs/closure_iter1.pdf
 
 --proposal, --min-gen, --min-rec and --mode must be what the builder ran
 with. Without --weights the prediction is the UNWEIGHTED proposal, which
