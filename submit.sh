@@ -3,7 +3,9 @@
 # Submit from the repo so the jobs' SLURM_SUBMIT_DIR holds the macro and card.
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
-N_EVENTS_TOTAL="${1:-50000000}"   # e.g. 5e7
+# printf turns 5e7 / 1e7 into an integer: bash arithmetic rejects exponent
+# notation ("value too great for base") and would stop the submission.
+N_EVENTS_TOTAL=$(printf '%.0f' "${1:-50000000}") || exit 1   # e.g. 5e7
 EVENTS_PER_FILE=5000
 FILES_PER_JOB=100
 CONCURRENCY="${2:-100}"

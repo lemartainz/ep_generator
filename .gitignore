@@ -21,3 +21,7 @@ compare/
 runEventGenerator_cpp*
 *_ACLiC_dict*
 __pycache__/
+
+# truth ntuples (generator truth_ntuple output, sim GEN via mc_tree_to_truth.py):
+# hundreds of MB, above GitHub's 100 MB limit, and regenerable
+gen_truth*.root
