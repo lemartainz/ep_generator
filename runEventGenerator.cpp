@@ -225,6 +225,7 @@ struct ReadInput {
     MassSpec dr_mass;     // enabled == false -> same spec as X
     std::string reaction;
     bool print_debug      = false;
+    int  progress_every   = 0;     // print "Progress:" every N good events; 0 = every 10%
     bool write_lund       = true;
     bool gen_plots        = false;
     // Data-driven sampling (optional): a ROOT file containing a TH3D
@@ -424,6 +425,10 @@ ReadInput readInputFile(const string &filename) {
         } else if (key == "gen_plots") {
             std::string val; iss >> val;
             input.gen_plots = (val == "true" || val == "1");
+        } else if (key == "progress_every") {
+            // progress_every: N  -- a "Progress:" line every N good events
+            // (default every 10%); run_local.sh sets 1% for its live display
+            iss >> input.progress_every;
         } else if (input.weights.parseKey(key, iss)) {
             // weight_func / xsec_weight / xsec_weight_mode / pair_weight
         } else if (key == "truth_ntuple") {
@@ -1207,7 +1212,8 @@ void runEventGenerator(const std::string& lund_filename = "events.lund",
     long long n_reject_finalcheck  = 0;
 
     const int target_events = input.num_events;
-    const int progress_step = std::max(1, target_events / 10);
+    const int progress_step = input.progress_every > 0 ? input.progress_every
+                                                       : std::max(1, target_events / 10);
 
     // X mass from three-body phase space at each event's W (mass_<pdg>: ps)
     const bool x_mass_ps = [&] {

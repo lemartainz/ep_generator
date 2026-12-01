@@ -50,6 +50,28 @@ half of its cross section sits in cells the builder fitted (the rest got the
 pass-through factor and follow the proposal, not the data). The
 normalization still uses the fitted cells only, and the 1-D panels draw the
 fitted-only cross section dashed.
+
+The slower-particle target (build_pair_weight.py --slow-target) is checked
+the same way, since it is one more factor in every event's weight:
+
+    --slow-target 2212 ../pslow_xsec_iter0.npz
+
+the truth-level target the builder was given (from the joint acceptance's
+per-event weights, like the pair targets). A reco-level target (an R.npz
+given, '--slow-target 2212 D.npz R.npz --proposal ../gen.root') is compared
+through what the builder fitted: (D / R) x the proposal's own truth
+histogram, so --proposal must be the builder's --gen sample. It writes
+
+    <out>_3d_slowp.pdf      page per Q2 bin, panel per W bin, |p| of the
+                            slower particle on x
+    <out>_1d.pdf, page 2    Q2, W and |p_slow| projections; the Q2 and W
+                            panels also draw the first pair target's cross
+                            section scaled to the same integral, so a
+                            disagreement between the targets' (Q2, W)
+                            shapes -- which no weighting can satisfy at
+                            once -- is visible next to the closure.
+
+The slow target has its own scale (it is not in cross-section units).
 """
 
 import argparse
@@ -66,7 +88,7 @@ import matplotlib.pyplot as plt                                   # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages              # noqa: E402
 
 from truth_ntuple import (load_truth, pair_masses, pair_entries, parse_pids,  # noqa: E402
-                          pair_label)
+                          pair_label, slow_momenta)
 from plot_xsec_closure import load_xsec, load_weight_mask, draw_closure   # noqa: E402
 
 RED, BLUE, GREY = "#c0392b", "#1f3f8b", "0.55"
@@ -92,6 +114,15 @@ def tex_label(pids):
     return "$M(" + pair_label(*pids).replace("pbar", r"\bar{p}") + ")$"
 
 
+def slow_hist(a, pid, edges):
+    """(Q2, W, |p| of the slower `pid`) histogram, one entry per event -- what
+    the builder's slow_p_weight factor is fitted on."""
+    ev, p, _ = slow_momenta(a, pid)
+    pts = np.column_stack([np.asarray(a["Q2"], float)[ev], np.asarray(a["W"], float)[ev], p])
+    pts = pts[np.isfinite(pts).all(axis=1)]
+    return np.histogramdd(pts, bins=edges)[0]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--lund", required=True, help="the weighted generator run")
@@ -104,6 +135,13 @@ def main():
                          "decide which cells enter the normalization and are hatched")
     ap.add_argument("--unweighted", default=None,
                     help="an unweighted LUND to overlay on the 1-D projections")
+    ap.add_argument("--slow-target", nargs="+", default=None, metavar="ARG",
+                    help="'<pid> <S.npz> [<R.npz>]': the slower-particle target, as "
+                         "given to build_pair_weight.py --slow-target")
+    ap.add_argument("--proposal", default=None,
+                    help="the builder's --gen sample (LUND or truth ntuple): needed "
+                         "for a reco-level --slow-target, whose truth-level form is "
+                         "(D / R) x this sample's histogram")
     ap.add_argument("--out", default="../compare", help="output prefix")
     ap.add_argument("--norm", choices=("global", "panel"), default="global")
     ap.add_argument("--ncol", type=int, default=3)
@@ -206,6 +244,49 @@ def main():
                                           + (f"  (+ {tex_label(o['pids'])} overlaid)" if ov else ""))
             print(f"[{kind}] {out}: rms pull {rms:.2f}, median |LUND/xsec - 1| = {med:.3f}")
 
+    # ---- the slower-particle target: its truth-level form, the LUND on its
+    # ---- grid, and the cell-by-cell pages (its own scale) ----
+    slow = None
+    if args.slow_target:
+        spec = args.slow_target
+        if len(spec) not in (2, 3):
+            raise SystemExit("--slow-target takes '<pid> <S.npz> [<R.npz>]'")
+        pid = int(spec[0])
+        D, E, edges = load_xsec(spec[1], args.units, measured=True, dims=(3,))
+        T, TE = D, E
+        if len(spec) == 3:
+            if not args.proposal:
+                raise SystemExit("a reco-level --slow-target (with R.npz) needs --proposal, "
+                                 "the builder's --gen sample")
+            R, _, r_edges = load_xsec(spec[2], args.units, measured=True, dims=(3,))
+            if any(not np.allclose(a, b) for a, b in zip(r_edges, edges)):
+                raise SystemExit(f"{spec[2]}: edges differ from {spec[1]}")
+            G0 = slow_hist(load_truth(args.proposal, final_state=True), pid, edges)
+            ok = (R > 0) & (D > 0) & (G0 > 0)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                T = np.where(ok, D / R * G0, 0.0)
+                TE = np.where(ok, T * np.sqrt((E / D) ** 2 + 1.0 / R + 1.0 / G0), 0.0)
+            print(f"[slow] reco-level target: (D / R) x {os.path.basename(args.proposal)}'s "
+                  f"truth histogram on {int(ok.sum())} cells")
+        G = slow_hist(gen, pid, edges)
+        U = slow_hist(unw, pid, edges) if unw is not None else None
+        live = (load_weight_mask(args.weight, f"w_slowp_{pid}_fitted", D.shape)
+                if args.weight else G > 0)
+        s_scale = G[live].sum() / T[live].sum()
+        s_ydiv = G[live].sum() if args.y == "norm" else None
+        slow = dict(pid=pid, D=T, E=TE, edges=edges, G=G, U=U, live=live, scale=s_scale,
+                    label=f"slower {pair_label(pid, pid).split()[0]}")
+        out = f"{args.out}_3d_slowp.pdf"
+        rms, med = draw_closure(T, TE, G, edges, live, out,
+                                norm=args.norm, ncol=args.ncol, ratio_range=(r_lo, r_hi),
+                                tgt="target", m_label=f"$|p|$ of the {slow['label']}",
+                                pair=None, ynorm=ynorm, scale=s_scale, ydiv=s_ydiv,
+                                x_unit="GeV", kin_edge=False,
+                                panel_size=tuple(float(v) for v in args.panel_size.split(",")),
+                                ratio_gap=args.ratio_gap,
+                                title=f"Weighted LUND, $|p|$ of the {slow['label']}")
+        print(f"[3d] {out}: rms pull {rms:.2f}, median |LUND/target - 1| = {med:.3f}")
+
     # ---- 1-D projections, every target in every panel, common scale ----
     def proj(t, axis, arr, fitted_only=False):
         keep = np.where(t["live"], arr, 0.0) if fitted_only else arr
@@ -287,7 +368,76 @@ def main():
     out1 = f"{args.out}_1d.pdf"
     with PdfPages(out1) as pdf:
         pdf.savefig(fig, bbox_inches="tight")
-    plt.close(fig)
+        plt.close(fig)
+        if slow is not None:
+            pdf.savefig(slow_1d_page(slow, targets[0], args, ynorm, r_lo, r_hi), bbox_inches="tight")
+            plt.close("all")
+    print(f"[1d] {out1}" + (" (page 2: the slower-particle target)" if slow is not None else ""))
+
+
+def slow_1d_page(s, pair_t, args, ynorm, r_lo, r_hi):
+    """Q2, W and |p_slow| projections of the slower-particle target, the
+    weighted LUND (and the unweighted one, scaled), with a ratio panel. The Q2
+    and W panels also draw the first pair target's cross section scaled to the
+    slow target's integral: the two targets' (Q2, W) shapes side by side."""
+    from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
+    yf = 1.0 / s["G"][s["live"]].sum() if ynorm else 1.0
+
+    def proj(arr, axis, mask=None):
+        a = arr if mask is None else np.where(mask, arr, 0.0)
+        return a.sum(axis=tuple(x for x in range(a.ndim) if x != axis))
+
+    fig = plt.figure(figsize=(12.8, 8.6))
+    outer = GridSpec(2, 2, figure=fig, hspace=0.38, wspace=0.28)
+    spec = [(0, r"$Q^2$ [GeV$^2$]", r"$Q^2$"), (1, "$W$ [GeV]", "$W$"),
+            (2, rf"$|p|$ of the {s['label']} [GeV]", rf"$|p|$ of the {s['label']}")]
+    lab = s["label"]
+    for ip, (axis, xl, title) in enumerate(spec):
+        inner = GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[divmod(ip, 2)],
+                                        height_ratios=[3, 1.15], hspace=args.ratio_gap)
+        ax = fig.add_subplot(inner[0]); rx = fig.add_subplot(inner[1], sharex=ax)
+        edges = s["edges"][axis]; cc = 0.5 * (edges[:-1] + edges[1:])
+        T = proj(s["D"], axis) * s["scale"] * yf
+        TE = np.sqrt(proj(s["E"] ** 2, axis)) * s["scale"] * yf
+        TF = proj(s["D"], axis, s["live"]) * s["scale"] * yf
+        g = proj(s["G"], axis); G0, G1 = g * yf, g * yf ** 2
+        if s["U"] is not None:
+            u = proj(s["U"], axis); u = u * (G0.sum() / max(u.sum(), 1e-300))
+            ax.step(edges, np.r_[u, u[-1]], where="post", color=GREY, lw=1.0, ls=":",
+                    label="unweighted LUND (scaled)")
+        if axis < 2 and np.allclose(pair_t["edges"][axis], edges):
+            p = proj(pair_t["D"], axis)
+            p = p * (T.sum() / max(p.sum(), 1e-300))
+            ax.step(cc, p, where="mid", color="0.35", lw=1.2, ls="-.",
+                    label=f"{tex_label(pair_t['pids'])} cross section, same integral")
+        ax.fill_between(cc, T, step="mid", color=RED, alpha=0.10)
+        ax.errorbar(cc, T, yerr=TE, fmt="none", ecolor=RED, elinewidth=1, capsize=2)
+        ax.step(cc, T, where="mid", color=RED, lw=1.6, label=f"target, {lab}")
+        unfit = 1.0 - TF.sum() / max(T.sum(), 1e-300)
+        if unfit > 1e-3:
+            ax.step(cc, TF, where="mid", color=RED, lw=1.0, ls="--", label="fitted cells only")
+        ax.errorbar(cc, G0, yerr=np.sqrt(G1), fmt="o", ms=3.4, color=BLUE, label="weighted LUND")
+        rx.axhline(1.0, color="0.3", lw=1.0)
+        ok = T > 0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rr = np.where(ok, G0 / T, np.nan)
+            re = np.where(ok, np.sqrt(G1 + TE ** 2) / T, np.nan)
+        rx.errorbar(cc, rr, yerr=re, fmt="o", ms=3, color=BLUE)
+        pull = ((G0 - T) / np.sqrt(G1 + TE ** 2))[ok]
+        rx.text(0.02, 0.78, f"{lab}: rms pull {np.sqrt((pull ** 2).mean()):.2f}"
+                + (f", {unfit:.0%} unfitted" if unfit > 1e-3 else ""),
+                transform=rx.transAxes, fontsize=7)
+        ax.set_xlim(edges[0], edges[-1]); ax.set_ylim(0, None)
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_ylabel("entries / bin  (norm.)" if ynorm else "LUND entries / bin", fontsize=8.5)
+        ax.tick_params(labelsize=8, labelbottom=False)
+        if ip == 0:
+            ax.legend(fontsize=7, loc="upper right", framealpha=0.9)
+        rx.set_ylim(r_lo, r_hi); rx.set_ylabel("LUND / target", fontsize=8)
+        rx.set_xlabel(xl, fontsize=9); rx.tick_params(labelsize=8)
+    fig.add_subplot(outer[1, 1]).axis("off")
+    fig.suptitle(f"Generated vs the {lab} target -- 1-D projections", fontsize=11, y=0.995)
+    return fig
 
 if __name__ == "__main__":
     main()

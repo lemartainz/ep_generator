@@ -19,9 +19,13 @@
 //                                             THnD w(Q2, W, M_AB, -t' of the
 //                                             rest), one per species pair,
 //                                             repeatable
-//   pair_weight_mode:  interp | bin           (default interp; must match
-//                                             what build_pair_weight.py
-//                                             was run with)
+//   pair_weight_mode:  interp | bin | hybrid | <a>,<b>,<c>,<d>
+//                                             per axis (Q2, W, M or |p|, -t'),
+//                                             each interp or bin; hybrid =
+//                                             bin,bin,interp,interp (default
+//                                             interp; must match what
+//                                             build_pair_weight.py --mode was
+//                                             run with -- it prints the line)
 //   pair_weight_stage1: <root file> [<hist>]  TH2D A(Q2, W) from the same
 //                                             build, default w_pair_stage1
 //   slow_p_weight:     <root file> <hist> [<pid>]
@@ -114,8 +118,13 @@ struct WeightConfig {
     // run with (its --mode, default interp): a surface fitted per bin and
     // read interpolated -- or the reverse -- no longer reproduces its
     // target. interp gives a continuous w(Q2, W, M); bin imprints the grid
-    // on the events as steps in Q2 and W.
-    bool pair_weight_interp = true;
+    // on the events as steps in Q2 and W. Per axis, in the surface order
+    // (Q2, W, M or |p|, -t'): true = multilinear between bin centers on that
+    // axis, false = the event's own bin. hybrid (bin, bin, interp, interp)
+    // keeps the (Q2, W) grid per bin -- a wide W bin at threshold is then
+    // not blended with its neighbour -- and the M, -t', |p| shapes smooth.
+    bool pair_weight_axis[4] = {true, true, true, true};
+    std::string pair_weight_mode_text = "interp";
     // Electron-stage factor A(Q2, W) of the pair weights, a TH2D written by
     // build_pair_weight.py into the SAME file as the surfaces: per (Q2, W)
     // cell, the largest product the builder's sample realizes there (times
@@ -157,10 +166,11 @@ struct WeightConfig {
             }
         } else if (key == "pair_weight_mode") {
             std::string val; iss >> val;
-            pair_weight_interp = (val != "bin");
-            if (val != "interp" && val != "bin") {
+            if (!parsePairMode(val)) {
                 std::cerr << "WARNING: unrecognized pair_weight_mode '" << val
-                          << "'; using interp." << std::endl;
+                          << "' (interp, bin, hybrid or four comma-separated "
+                          << "interp/bin); using interp." << std::endl;
+                parsePairMode("interp");
             }
         } else if (key == "pair_weight") {
             // pair_weight: file.root hist_name pidA pidB  (all four required:
@@ -202,6 +212,27 @@ struct WeightConfig {
         } else {
             return false;
         }
+        return true;
+    }
+
+    // interp | bin | hybrid | four comma-separated interp/bin, one per axis
+    // (Q2, W, M or |p|, -t'). False (and nothing set) on anything else.
+    bool parsePairMode(const std::string &val) {
+        std::string spec = val;
+        if (val == "interp") spec = "interp,interp,interp,interp";
+        else if (val == "bin") spec = "bin,bin,bin,bin";
+        else if (val == "hybrid") spec = "bin,bin,interp,interp";
+        bool ax[4];
+        std::istringstream ss(spec);
+        std::string tok;
+        int n = 0;
+        while (std::getline(ss, tok, ',')) {
+            if (n >= 4 || (tok != "interp" && tok != "bin")) return false;
+            ax[n++] = (tok == "interp");
+        }
+        if (n != 4) return false;
+        for (int d = 0; d < 4; ++d) pair_weight_axis[d] = ax[d];
+        pair_weight_mode_text = (val == "interp" || val == "bin") ? val : spec;
         return true;
     }
 
@@ -284,9 +315,7 @@ public:
             if (!ps.open(pw.file, pw.name, "pair_weight")) { pairs_ok = false; break; }
             const bool four = ps.usesRestT();
             std::cout << "Pair-mass weight enabled: " << pw.file << ":" << pw.name
-                      << "  (" << (cfg_.pair_weight_interp
-                                       ? (four ? "quadrilinear" : "trilinear Interpolate")
-                                       : "per-bin lookup")
+                      << "  (" << modeDescription(four ? 4 : 3)
                       << " on Q2, W, M(" << pw.pidA << "," << pw.pidB << ")"
                       << (four ? ", -t' of the rest" : "")
                       << ", product over all such pairs)" << std::endl;
@@ -317,8 +346,7 @@ public:
                 } else {
                     std::cout << "Slower-particle momentum weight enabled: "
                               << cfg_.slow_p_file << ":" << cfg_.slow_p_name << "  ("
-                              << (cfg_.pair_weight_interp ? "trilinear Interpolate"
-                                                          : "per-bin lookup")
+                              << modeDescription(3, true)
                               << " on Q2, W, |p| of the slower " << cfg_.slow_p_pid
                               << ", one more factor of the pair product)" << std::endl;
                 }
@@ -588,43 +616,65 @@ private:
 
         bool usesRestT() const { return hn != nullptr; }
 
-        double lookup(double q2, double w, double m, double tp, bool interp) const {
-            if (hn) return lookup4(q2, w, m, tp, interp);
+        // axes: per axis (Q2, W, M, -t'), interpolate (true) or the event's
+        // own bin (false); a TH3D uses the first three.
+        double lookup(double q2, double w, double m, double tp, const bool *axes) const {
+            if (hn) return lookup4(q2, w, m, tp, axes);
             const TAxis *xa = hist->GetXaxis();
             const TAxis *ya = hist->GetYaxis();
             const TAxis *za = hist->GetZaxis();
             if (!inRange(xa, q2) || !inRange(ya, w)) return 0.0;
-            if (!inRange(za, m) || !interp) {
+            if (!inRange(za, m) || !(axes[0] || axes[1] || axes[2])) {
                 // FindBin returns 0 / nbins+1 outside the axis: the bins
                 // the pass-through factor lives in.
                 return hist->GetBinContent(xa->FindBin(q2), ya->FindBin(w),
                                            za->FindBin(m));
             }
-            return hist->Interpolate(clampToCenters(xa, q2),
-                                     clampToCenters(ya, w),
-                                     clampToCenters(za, m));
+            if (axes[0] && axes[1] && axes[2]) {
+                return hist->Interpolate(clampToCenters(xa, q2),
+                                         clampToCenters(ya, w),
+                                         clampToCenters(za, m));
+            }
+            const TAxis *ax[3] = {xa, ya, za};
+            const double x[3] = {q2, w, m};
+            return multilinear<3>(ax, x, axes, [this](const Int_t *i) {
+                return hist->GetBinContent(i[0], i[1], i[2]);
+            });
         }
 
-        double lookup4(double q2, double w, double m, double tp, bool interp) const {
+        double lookup4(double q2, double w, double m, double tp, const bool *axes) const {
             const TAxis *ax[4] = {hn->GetAxis(0), hn->GetAxis(1),
                                   hn->GetAxis(2), hn->GetAxis(3)};
             const double x[4] = {q2, w, m, tp};
             if (!inRange(ax[0], q2) || !inRange(ax[1], w)) return 0.0;
-            Int_t idx[4];
-            if (!inRange(ax[2], m) || !inRange(ax[3], tp) || !interp) {
+            if (!inRange(ax[2], m) || !inRange(ax[3], tp)
+                || !(axes[0] || axes[1] || axes[2] || axes[3])) {
                 // FindFixBin returns 0 / nbins+1 outside the axis: the bins
                 // the pass-through factor lives in.
+                Int_t idx[4];
                 for (int d = 0; d < 4; ++d) idx[d] = ax[d]->FindFixBin(x[d]);
                 return hn->GetBinContent(hn->GetBin(idx));
             }
-            // Multilinear between bin centers, clamped into their hull: the
-            // 4-D version of TH3::Interpolate, and the node blend
-            // build_pair_weight.py fitted (interp_nodes_nd).
-            Int_t lo[4];
-            double f[4];
-            for (int d = 0; d < 4; ++d) {
+            return multilinear<4>(ax, x, axes, [this](const Int_t *i) {
+                return hn->GetBinContent(hn->GetBin(i));
+            });
+        }
+
+        // Multilinear between bin centers, clamped into their hull, on the
+        // axes with interp[d] true -- the D-dimensional TH3::Interpolate --
+        // and the event's own bin on the others: the node blend
+        // build_pair_weight.py fitted (interp_nodes_nd). Caller has checked
+        // that x is inside every axis range.
+        template <int D, class Get>
+        static double multilinear(const TAxis *const *ax, const double *x,
+                                  const bool *interp, Get get) {
+            Int_t lo[D];
+            double f[D];
+            for (int d = 0; d < D; ++d) {
                 const int n = ax[d]->GetNbins();
-                if (n == 1) { lo[d] = 1; f[d] = 0.0; continue; }
+                f[d] = 0.0;
+                if (!interp[d]) { lo[d] = ax[d]->FindFixBin(x[d]); continue; }
+                if (n == 1) { lo[d] = 1; continue; }
                 const double xc = std::min(std::max(x[d], ax[d]->GetBinCenter(1)),
                                            ax[d]->GetBinCenter(n));
                 int j = ax[d]->FindFixBin(xc);
@@ -635,14 +685,15 @@ private:
                 f[d] = std::min(std::max((xc - c0) / (c1 - c0), 0.0), 1.0);
             }
             double sum = 0.0;
-            for (int corner = 0; corner < 16; ++corner) {
+            Int_t idx[D];
+            for (int corner = 0; corner < (1 << D); ++corner) {
                 double lam = 1.0;
-                for (int d = 0; d < 4; ++d) {
-                    const int up = (corner >> (3 - d)) & 1;
+                for (int d = 0; d < D; ++d) {
+                    const int up = (corner >> (D - 1 - d)) & 1;
                     idx[d] = std::min(lo[d] + up, ax[d]->GetNbins());
                     lam *= up ? f[d] : 1.0 - f[d];
                 }
-                if (lam > 0.0) sum += lam * hn->GetBinContent(hn->GetBin(idx));
+                if (lam > 0.0) sum += lam * get(idx);
             }
             return sum;
         }
@@ -707,7 +758,7 @@ private:
                     if (j == i || fp[j].first != ps.pidB) continue;
                     const double m = (fp[i].second + fp[j].second).M();
                     const double tp = ps.usesRestT() ? restMinusTPrime(kin, fp, i, j, m) : 0.0;
-                    w *= ps.lookup(kin.Q2, kin.W, m, tp, cfg_.pair_weight_interp);
+                    w *= ps.lookup(kin.Q2, kin.W, m, tp, cfg_.pair_weight_axis);
                     if (!(w > 0.0)) return false;
                     ++n_pairs;
                 }
@@ -729,7 +780,7 @@ private:
                 else if (p2 < 0.0 || p < p2) { p2 = p; }
             }
             if (n < 2) return false;
-            w *= slow_.lookup(kin.Q2, kin.W, p1, 0.0, cfg_.pair_weight_interp);
+            w *= slow_.lookup(kin.Q2, kin.W, p1, 0.0, cfg_.pair_weight_axis);
             if (!(w > 0.0)) return false;
         }
         // The builder normalizes to the largest factor realized on ITS
@@ -757,6 +808,23 @@ private:
         const TAxis *ya = stage1_.hist->GetYaxis();
         if (!Surface2D::inRange(xa, Q2) || !Surface2D::inRange(ya, W)) return 0.0;
         return stage1_.hist->GetBinContent(xa->FindFixBin(Q2), ya->FindFixBin(W));
+    }
+
+    // How the pair surfaces are read, for the load messages.
+    std::string modeDescription(int nd, bool slow = false) const {
+        const char *names[4] = {"Q2", "W", slow ? "|p|" : "M", "-t'"};
+        const bool *a = cfg_.pair_weight_axis;
+        bool all = true, none = true;
+        for (int d = 0; d < nd; ++d) { all = all && a[d]; none = none && !a[d]; }
+        if (none) return "per-bin lookup";
+        if (all) return nd == 4 ? "quadrilinear" : "trilinear Interpolate";
+        std::string on, off;
+        for (int d = 0; d < nd; ++d) {
+            std::string &s = a[d] ? on : off;
+            if (!s.empty()) s += ", ";
+            s += names[d];
+        }
+        return "per bin in " + off + " and interpolated in " + on + ";";
     }
 
     WeightConfig cfg_;

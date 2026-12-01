@@ -109,6 +109,7 @@ Any lines beginning with # are ignored.
 | write_lund  | Write output LUND file                         | int (0 / 1) |
 | gen_plots   | Show plots                                    | int (0 / 1) |
 | print_debug | Print debug information                        | int (0 / 1) |
+| progress_every | Print a progress line every N good events (default every 10%) | int |
 | reaction    | Wanted reaction string                         | string     |
 
 ### Optional Parameters
@@ -124,6 +125,7 @@ Any lines beginning with # are ignored.
 | dr_top_pid  | Which X daughter sits at the photon vertex (default `-2212`, the pbar) | int |
 | dr_mass     | Mass of the (top + middle) pair for the double-Regge events: `<func> <val> [<width>]`, same functions as `mass_<pdg>`, or `ps` (default: the X spec) | string |
 | pair_weight | 3-D pair-mass weight `w(Q^2, W, M_AB)` evaluated on **every** `(A, B)` pair in the final state and multiplied together: `<root file> <hist name> <pidA> <pidB>`. Repeatable; all lines form one accept-reject | string |
+| pair_weight_mode | How the pair_weight and slow_p_weight surfaces are read, per axis `(Q^2, W, M or \|p\|, -t')`: `interp` (default, multilinear between bin centres), `bin` (per-bin lookup), `hybrid` (= `bin,bin,interp,interp`: per bin on the `(Q^2, W)` grid, continuous in `M`, `-t'` and `\|p\|`), or any comma list of four. Must be the `--mode` the surfaces were built with; `build_pair_weight.py` prints the line | string |
 | slow_p_weight | Slower-particle momentum weight `w(Q^2, W, \|p\|)` on the lab \|p\| of the slower of the two `<pid>` particles (default 2212): `<root file> <hist name> [<pid>]`. One more factor of the pair-weight product, fitted jointly with the pair surfaces by `build_pair_weight.py --slow-target` and read from the same file, in the same `pair_weight_mode`. It fixes what the pair targets leave free: how the two protons share the momentum transfer, which otherwise stays whatever the proposal's `t_slope` made it | string |
 | truth_ntuple | Write a per-accepted-event truth TTree of `(Q2, W, M, Ep, theta_e)` plus the final-state 4-vectors to this ROOT file | string |
 

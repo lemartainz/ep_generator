@@ -124,6 +124,15 @@ closure is therefore exact for the interpolated lookup, which is not the
 case for a per-bin ratio read interpolated afterwards. --mode bin fits
 and reads per bin; the generator's `pair_weight_mode` must match.
 
+The mode can also be set per axis. --mode hybrid (= bin,bin,interp,interp
+over Q2, W, M or |p|, -t') reads the (Q2, W) grid per bin and blends only
+along M, -t' and |p|. Interpolating in W ties a wide bin at the reaction
+threshold to its neighbour: phase space vanishes at threshold, so the
+events of the first W bin sit above its center and take most of their
+weight from the next node, and the fit cannot set that bin on its own.
+Per bin in (Q2, W) that bin is free, while the M, -t' and |p| shapes the
+events carry inside each cell stay continuous.
+
 What happens outside the fitted cells
 -------------------------------------
 With several entries per event, "no information" and "nothing there" have
@@ -202,6 +211,7 @@ import itertools
 import os
 import shutil
 import sys
+import time
 
 import numpy as np
 import ROOT
@@ -322,14 +332,49 @@ def interp_nodes_1d(x, edges):
     return j, t
 
 
-def interp_nodes_nd(coords, edges, shape):
-    """(n, 2^d) flat node indices and (n, 2^d) multilinear weights, one axis
-    per coordinate: trilinear for (Q2, W, M) -- TH3::Interpolate -- and
-    quadrilinear for (Q2, W, M, -t'), which EventWeighter's PairSurface forms
-    itself with the same clamping."""
-    idx, frac = zip(*(interp_nodes_1d(v, e) for v, e in zip(coords, edges)))
+MODE_AXES = ("Q2", "W", "M", "-t'")
+MODE_ALIASES = {"interp": ("interp",) * 4, "bin": ("bin",) * 4,
+                "hybrid": ("bin", "bin", "interp", "interp")}
+
+
+def parse_mode(text):
+    """The lookup mode, per axis in the surface order (Q2, W, M or |p|, -t'):
+    'interp', 'bin', 'hybrid' (= bin,bin,interp,interp), or an explicit
+    comma list of 'interp'/'bin', 4 entries (a 3-D surface uses the first
+    3). Returns (the card string, tuple of 4 bools: True = interpolate)."""
+    text = text.strip()
+    if text in MODE_ALIASES:
+        parts = MODE_ALIASES[text]
+    else:
+        parts = tuple(p.strip() for p in text.split(","))
+        if len(parts) != 4 or any(p not in ("interp", "bin") for p in parts):
+            raise argparse.ArgumentTypeError(
+                f"mode {text!r}: give interp, bin, hybrid or four comma-separated "
+                f"interp/bin entries for ({', '.join(MODE_AXES)})")
+    card = text if text in MODE_ALIASES else ",".join(parts)
+    return card, tuple(p == "interp" for p in parts)
+
+
+def interp_nodes_nd(coords, edges, shape, interp_axes=None):
+    """(n, 2^k) flat node indices and (n, 2^k) multilinear weights, k the
+    number of interpolated axes: trilinear for (Q2, W, M) -- TH3::Interpolate
+    -- and quadrilinear for (Q2, W, M, -t'), which EventWeighter's
+    PairSurface forms itself with the same clamping. An axis read per bin
+    (interp_axes[d] False) contributes its own cell index and no blend --
+    EventWeighter's mixed lookup (PairSurface::lookupMixed)."""
+    d = len(shape)
+    interp_axes = (True,) * d if interp_axes is None else tuple(interp_axes[:d])
+    idx, frac = [], []
+    for v, e, n, on in zip(coords, edges, shape, interp_axes):
+        if on:
+            j, t = interp_nodes_1d(v, e)
+        else:
+            j = np.clip(np.searchsorted(e, v, side="right") - 1, 0, n - 1)
+            t = np.zeros(len(v))
+        idx.append(j)
+        frac.append(t)
     nodes, lam = [], []
-    for corner in itertools.product((0, 1), repeat=len(shape)):
+    for corner in itertools.product(*(((0, 1) if on else (0,)) for on in interp_axes)):
         ijk = tuple(np.minimum(i + c, n - 1) for i, c, n in zip(idx, corner, shape))
         nodes.append(np.ravel_multi_index(ijk, shape))
         weight = np.ones(len(idx[0]))
@@ -427,16 +472,24 @@ class Target:
         flat = np.where(inside, flat, np.where(qw_in, self.OUT_M, self.OUT_QW))
         self.ev, self.flat, self.inside = ev, flat, inside
         self.has_pair = per_event > 0
-        self.interp = interp
+        # interp: True / False for every axis, or a per-axis tuple
+        # (Q2, W, M or |p|, -t') from parse_mode
+        axes = (bool(interp),) * 4 if isinstance(interp, (bool, np.bool_)) else tuple(interp)
+        self.interp_axes = axes[:self.ndim]
+        self.interp = any(self.interp_axes)
+        self.mode_text = ("interp" if all(self.interp_axes) else
+                          "bin" if not self.interp else
+                          ",".join("interp" if a else "bin" for a in self.interp_axes))
 
         # The lookup each entry's factor is formed from: its own cell (bin
-        # mode), or the 2^d bin-center nodes around it with multilinear
-        # weights (interp mode) -- the same blend the generator forms after
-        # clamping into the hull (TH3::Interpolate in 3-D, PairSurface's own
-        # quadrilinear lookup in 4-D). Out-of-grid entries keep a single node
-        # at their fixed extended slot.
-        if interp:
-            nodes, lam = interp_nodes_nd(coords, self.edges, self.shape)
+        # mode), or the 2^k bin-center nodes around it with multilinear
+        # weights over the k interpolated axes (interp, or per axis) -- the
+        # same blend the generator forms after clamping into the hull
+        # (TH3::Interpolate in 3-D, PairSurface's own multilinear lookup in
+        # 4-D or mixed). Out-of-grid entries keep a single node at their
+        # fixed extended slot.
+        if self.interp:
+            nodes, lam = interp_nodes_nd(coords, self.edges, self.shape, self.interp_axes)
         else:
             nodes, lam = flat[:, None].copy(), np.ones((len(ev), 1))
         out = ~inside
@@ -503,7 +556,7 @@ class Target:
 
     def factors(self):
         """Per-entry factor: the blend of its nodes' current values."""
-        return (self.lam * self.u[self.nodes]).sum(axis=1)
+        return np.einsum("ij,ij->i", self.lam, self.u[self.nodes])
 
     def dead_events(self, n_ev):
         """Events this surface vetoes outright: no pair, or an entry whose
@@ -528,16 +581,27 @@ class Target:
         # the fitted nodes it interpolates from)
         self.node_param = self.param_of_cell[self.nodes]
         self.node_sel = self.node_param >= 0
+        # the gradient's (entry, node) pairs, fixed for the whole fit: gathered
+        # once here instead of masking the full (entries x nodes) array per call
+        rows, cols = np.nonzero(self.node_sel)
+        self._g_rows = rows
+        self._g_par = self.node_param[rows, cols]
+        self._g_lam = self.lam[rows, cols]
+        self._f = None
 
     def log_factors(self):
-        return np.log(self.factors())
+        # cached: Fit.__call__ forms the event weights (this) and then the
+        # gradient (grad_accumulate) at the same factor values
+        self._f = self.factors()
+        return np.log(self._f)
 
     def grad_accumulate(self, wG, n_par):
         """sum over entries of w_e G_e * d log f_i / d theta_c, per parameter:
-        d log f / d theta_c = lam_c u_c / f."""
-        coef = (wG[self.ev] / self.factors())[:, None] * self.lam
-        sel = self.node_sel
-        g = np.bincount(self.node_param[sel], weights=coef[sel], minlength=n_par)
+        d log f / d theta_c = lam_c u_c / f. Only called from Fit.__call__,
+        right after event_weights at the same factors (self._f)."""
+        f = self._f if self._f is not None else self.factors()
+        coef = (wG[self.ev] / f)[self._g_rows] * self._g_lam
+        g = np.bincount(self._g_par, weights=coef, minlength=n_par)
         return g * self.u[self.fit_cells]
 
     def hist(self, w):
@@ -641,7 +705,60 @@ class Fit:
         return chi2, grad
 
 
-def fit_surfaces(targets, n_ev, prior, rounds, maxiter, bound):
+def _hms(s):
+    s = int(round(s))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+class FitProgress:
+    """L-BFGS callback: a progress bar per round on a terminal (redrawn in
+    place), or a plain line every `every` iterations when the output goes to
+    a file. 'left' assumes the round runs to --max-iter, so it is an upper
+    bound: L-BFGS stops earlier once converged.
+
+    It also ends the round once chi2 has fallen by less than `rel_tol`
+    (relative) over the last `window` iterations (--rel-tol, --tol-window):
+    L-BFGS-B's own ftol is per iteration and, at 1e-12, never fires on a
+    chi2 of 1e4, so a converged round otherwise idles to --max-iter.
+    rel_tol 0 turns this off."""
+
+    def __init__(self, r, rounds, maxiter, rel_tol=0.0, window=10, every=25, width=24):
+        self.r, self.rounds, self.maxiter = r, rounds, maxiter
+        self.rel_tol, self.window = rel_tol, window
+        self.every, self.width = every, width
+        self.tty = sys.stdout.isatty()
+        self.t0, self.it, self.hist = time.time(), 0, []
+        self.converged, self.x, self.fun = False, None, None
+
+    def __call__(self, intermediate_result):
+        self.it += 1
+        chi2 = float(intermediate_result.fun)
+        self.hist.append(chi2)
+        self.x, self.fun = np.array(intermediate_result.x, copy=True), chi2
+        el = time.time() - self.t0
+        per = el / self.it
+        k = self.window
+        back = self.hist[-k - 1] if len(self.hist) > k else self.hist[0]
+        d = (chi2 - back) / max(abs(back), 1e-300)
+        self.converged = self.rel_tol > 0 and len(self.hist) > k and -d < self.rel_tol
+        fill = int(round(self.width * min(self.it / self.maxiter, 1.0)))
+        msg = (f"[fit] round {self.r}/{self.rounds} [{'#' * fill}{'.' * (self.width - fill)}] "
+               f"{self.it}/{self.maxiter} it  chi2 {chi2:.1f} ({100 * d:+.4f}% over {k} it)  "
+               f"{per:.2f} s/it  {_hms(el)} elapsed, <= {_hms(per * (self.maxiter - self.it))} left")
+        if self.tty:
+            print("\r" + msg + "  ", end="", flush=True)
+        elif self.it % self.every == 0 or self.converged:
+            print(msg, flush=True)
+        if self.converged:
+            raise StopIteration
+
+    def close(self):
+        if self.tty and self.it:
+            print(flush=True)
+        return time.time() - self.t0
+
+
+def fit_surfaces(targets, n_ev, prior, rounds, maxiter, bound, rel_tol=0.0, window=10):
     """Minimize the joint chi2; the surfaces are updated in place.
     Returns the event weights on the sample."""
     dead = np.zeros(n_ev, dtype=bool)
@@ -664,17 +781,25 @@ def fit_surfaces(targets, n_ev, prior, rounds, maxiter, bound):
     chi2_prev = None
     for r in range(1, rounds + 1):
         fit.update_sigma()
+        prog = FitProgress(r, rounds, maxiter, rel_tol=rel_tol, window=window)
         res = minimize(fit, theta, jac=True, method="L-BFGS-B",
-                       bounds=[(-lb, lb)] * fit.n_par,
+                       bounds=[(-lb, lb)] * fit.n_par, callback=prog,
                        options=dict(maxiter=maxiter, ftol=1e-12, gtol=1e-8))
-        theta = res.x
+        took = prog.close()
+        if prog.converged:
+            # stopped by the callback: keep the iterate it judged converged
+            theta, chi2_r, nit = prog.x, prog.fun, prog.it
+            why = f"converged: chi2 fell < {rel_tol:g} (relative) over {window} iterations"
+        else:
+            theta, chi2_r, nit = res.x, float(res.fun), res.nit
+            why = res.message if isinstance(res.message, str) else res.message.decode()
         fit.set_theta(theta)
         ndf = max(fit.n_par, 1)
-        print(f"[fit] round {r}: chi2 = {res.fun:.1f} for {ndf} parameters "
-              f"({res.nit} iterations, {res.message if isinstance(res.message, str) else res.message.decode()})")
-        if chi2_prev is not None and abs(chi2_prev - res.fun) < 1e-3 * max(res.fun, 1.0):
+        print(f"[fit] round {r}: chi2 = {chi2_r:.1f} for {ndf} parameters "
+              f"({nit} iterations in {_hms(took)}, {why})")
+        if chi2_prev is not None and abs(chi2_prev - chi2_r) < 1e-3 * max(chi2_r, 1.0):
             break
-        chi2_prev = res.fun
+        chi2_prev = chi2_r
     at_bound = int((np.abs(theta) > 0.999 * lb).sum())
     if at_bound:
         print(f"[fit] WARNING: {at_bound} factors sit at the --bound {bound:g}; "
@@ -737,7 +862,7 @@ def write_surfaces(targets, out):
         u = t.grid()
         if t.ndim == 4:
             title = (f"w(Q2, W, M({t.label}), -t' of the rest) fitted for "
-                     f"{'interp' if t.interp else 'bin'}")
+                     f"{t.mode_text}")
             write_thn(t.name, title, t.edges, u, float(t.u[t.OUT_M])).Write()
             write_thn(t.name + "_fitted", "1 = cell fitted to the target", t.edges,
                       t.fitted.astype(float)).Write()
@@ -747,10 +872,10 @@ def write_surfaces(targets, out):
         xe, ye, ze = (_darr('d', [float(v) for v in e]) for e in t.edges)
         if t.kind == "slow":
             title = (f"w(Q^{{2}},W,|p| of the {t.label}) fitted for "
-                     f"{'interp' if t.interp else 'bin'};"
+                     f"{t.mode_text};"
                      f"Q^{{2}} [GeV^{{2}}];W [GeV];|p| of the {t.label} [GeV]")
         else:
-            title = (f"w(Q^{{2}},W,M_{{{t.label}}}) fitted for {'interp' if t.interp else 'bin'};"
+            title = (f"w(Q^{{2}},W,M_{{{t.label}}}) fitted for {t.mode_text};"
                      f"Q^{{2}} [GeV^{{2}}];W [GeV];M({t.label}) [GeV]")
         h = ROOT.TH3D(t.name, title, nx, xe, ny, ye, nz, ze)
         hm = ROOT.TH3D(t.name + "_fitted", "1 = cell fitted to the target;"
@@ -885,11 +1010,16 @@ def main():
                     help="target mass for -t' of a 4-D target; default: the "
                          "LUND header's, else the proton's")
     ap.add_argument("--out", required=True, help="output ROOT file (all surfaces)")
-    ap.add_argument("--mode", choices=("interp", "bin"), default="interp",
+    ap.add_argument("--mode", type=parse_mode, default=parse_mode("interp"),
                     help="how the generator will read the surfaces, fitted "
-                         "accordingly: interp (default) trilinear between bin "
-                         "centers -- continuous in Q2, W, M; bin -- per-cell "
-                         "steps. Set pair_weight_mode in the card to match.")
+                         "accordingly, per axis (Q2, W, M or |p|, -t'): interp "
+                         "(default) multilinear between bin centers -- "
+                         "continuous; bin -- per-cell steps; hybrid = "
+                         "bin,bin,interp,interp -- steps on the (Q2, W) grid, "
+                         "continuous in M, -t' and |p| (a wide W bin at "
+                         "threshold is not blended with its neighbour); or "
+                         "any comma list of four. Set pair_weight_mode in the "
+                         "card to the string the builder prints.")
     ap.add_argument("--target-units", choices=("integral", "density"), default=None,
                     help="how to read the target values; default: what the npz "
                          "records, else integral -- i.e. per-bin counts, which "
@@ -917,7 +1047,13 @@ def main():
                     help="outer rounds re-estimating the sample's own variance "
                          "term between L-BFGS runs (default 4)")
     ap.add_argument("--max-iter", type=int, default=2000,
-                    help="L-BFGS iterations per round (default 2000)")
+                    help="L-BFGS iterations per round at most (default 2000)")
+    ap.add_argument("--rel-tol", type=float, default=1e-5,
+                    help="end a round once chi2 has fallen by less than this "
+                         "fraction over the last --tol-window iterations "
+                         "(default 1e-5; 0 runs every round to --max-iter)")
+    ap.add_argument("--tol-window", type=int, default=10,
+                    help="iterations the --rel-tol change is measured over (default 10)")
     ap.add_argument("--prev", default=None,
                     help="previous cumulative pair_weight ROOT file (same "
                          "names and grids); the new corrections are multiplied "
@@ -953,12 +1089,13 @@ def main():
 
     m_target = (args.target_mass if args.target_mass is not None
                 else gen.get("target_mass", M_PROTON))
+    mode_card, mode_axes = args.mode
     targets = [Target(spec, gen, args.target_units, args.min_gen, args.min_rec,
-                      interp=(args.mode == "interp"), m_target=m_target)
+                      interp=mode_axes, m_target=m_target)
                for spec in args.target]
     for spec in args.slow_target:
         st = Target(spec, gen, args.target_units, args.min_gen, args.min_rec,
-                    interp=(args.mode == "interp"), m_target=m_target, kind="slow")
+                    interp=mode_axes, m_target=m_target, kind="slow")
         # one (Q2, W) domain for the whole product: outside it every factor is 0
         if any(not np.allclose(a, b) for a, b in zip(st.edges[:2], targets[0].edges[:2])):
             raise SystemExit("--slow-target: its Q2 and W edges must be the pair "
@@ -994,10 +1131,11 @@ def main():
         write_stage1(args.out, A, edges_q2, edges_w, args.stage1_margin,
                      args.stage1_min_events)
         print(f"[write] {args.out}: surfaces of {args.stage1_from} + {STAGE1_NAME}")
-        print_card(targets, args.out, args.mode, stage1=True)
+        print_card(targets, args.out, mode_card, stage1=True)
         return
 
-    w = fit_surfaces(targets, n_ev, args.prior, args.rounds, args.max_iter, args.bound)
+    w = fit_surfaces(targets, n_ev, args.prior, args.rounds, args.max_iter, args.bound,
+                     rel_tol=args.rel_tol, window=args.tol_window)
     fit_state = Fit(targets, n_ev, w > 0, args.prior)
     fit_state.update_sigma()
     closure(targets, w, fit_state)
@@ -1089,7 +1227,7 @@ def main():
     if args.archive:
         print(f"[archive] stored -> {_archive_copy(args.out, args.archive, 'pair')}")
 
-    print_card(targets, args.out, args.mode, stage1=A is not None)
+    print_card(targets, args.out, mode_card, stage1=A is not None)
 
 
 def print_card(targets, out, mode, stage1):
