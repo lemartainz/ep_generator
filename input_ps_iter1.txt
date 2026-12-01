@@ -1,0 +1,37 @@
+# Iteration 1 of the generation chain: the iteration-0 card (input_ps_iter0.txt)
+# unchanged -- same proposal: t_slope 0, mass_9999 BW 2 6, same ranges -- plus
+# the surfaces build_pair_weight.py fitted against it from the iter0 targets
+# (ppbar_joint_acceptance.ipynb cell 19, SIM_TAG 12293, ITER iter0; all three
+# corrected with the joint acceptance map's per-event weights, truth level):
+#   --target 2212,-2212 xsec4d_Mppbar_pooled_iter0.npz   (4-D)
+#   --target 2212,2212  xsec4d_Mpp_iter0.npz             (4-D)
+#   --slow-target 2212  pslow_xsec_iter0.npz             (3-D, the map's 4 |p_slow| bins)
+# built on gen_truth_12293_2M.root (the first 2M 12293 GEN events) with
+#   --min-gen 100 --mode hybrid
+# hybrid: per bin on the (Q2, W) grid, interpolated in M, -t' and |p_slow|.
+# The surfaces are relative to the iter0 card: change t_slope, mass_9999 or the
+# ranges here and they must be rebuilt. Hist names are the builder's defaults;
+# if the builder prints different lines, use those.
+#
+#   Farm:  INPUT=input_ps_iter1.txt OUTDIR=<new dir> ./submit.sh <N events>
+num_events:     200000
+beam_energy:    10.2
+W_min:          2.815
+target_pid:     2212
+theta_range:    5 35
+E_range:        0 10
+Q2_range:       0 10
+t_slope:        0
+print_debug:    0
+write_lund:     1
+gen_plots:      1
+reaction:       2212, 9999: 9999, 2212, -2212
+mass_9999:      BW 2 6
+
+pair_weight:        pair_weight_iter0.root w_pair_2212_-2212 2212 -2212
+pair_weight:        pair_weight_iter0.root w_pair_2212_2212  2212  2212
+pair_weight_mode:   hybrid
+pair_weight_stage1: pair_weight_iter0.root w_pair_stage1
+slow_p_weight:      pair_weight_iter0.root w_slowp_2212 2212
+
+truth_ntuple:   gen_truth_iter1.root
